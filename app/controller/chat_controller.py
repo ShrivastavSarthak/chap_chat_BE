@@ -1,11 +1,10 @@
 from  app.schema.chat_schema import ChatRequestSchema
 from fastapi.responses import StreamingResponse
 from fastapi import HTTPException, status
-from app.service.llm_service import LLMResponseService, guestLLMService
+from app.service.llm_service import userLLMService, guestLLMService
 from sqlalchemy.orm import Session
 from app.model.chats_modal import Chats, ChatHistory
 from app.schema.llm_schema import ChatRequest
-
 
 async def getUsersChat(userId:str,db:Session):
     try:
@@ -52,61 +51,62 @@ async def guestChatResponse(payload:ChatRequest):
             detail=f"Failed to generate response {str(e)}"
         )
 
-async def userChatResponse(payload:ChatRequestSchema, db:Session):
+
+
+async def userChatResponse(payload: ChatRequestSchema, db: Session):
     try:
-        dialogue_history=[]
-        
         chat_rec = db.query(Chats).filter(Chats.id == payload.chatId).first()
-        
+
         if not chat_rec:
             newChat = Chats(
-                id = payload.chatId,
-                userId = payload.userId,
-                title = payload.query[:10].strip() or "New Chat"
+                id=payload.chatId,
+                userId=payload.userId,
+                title=payload.query[:10].strip() or "New Chat",
             )
             db.add(newChat)
             db.commit()
-        else:
-            if chat_rec.userId != payload.userId:
-                raise HTTPException(
-                    status_code= status.HTTP_403_FORBIDDEN,
-                    detail="This chat does not belongs to the this user"
-                )
-            pastTurn =(
-                db.query(ChatHistory).filter(ChatHistory.chat_id == payload.chatId).order_by(ChatHistory.isCreated.asc()).all()
+        elif str(chat_rec.userId) != str(payload.userId):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This chat does not belong to this user",
             )
-            for turn in pastTurn:
-                dialogue_history.append({"role":"user", "content":turn.userResponse})
-                dialogue_history.append({"role":"assistant", "content":turn.agentResponse})
-        current_history = dialogue_history + [{"role": "user", "content": payload.query}]
+
+        engine = db.get_bind()
+
         async def stream_and_save():
             full_response = ""
             try:
-                async for chunk in LLMResponseService(current_history):
+                async for chunk in userLLMService(
+                    user_id=str(payload.userId),
+                    chat_id=str(payload.chatId),
+                    user_prompt=payload.query,
+                ):
                     full_response += chunk
                     yield chunk
             finally:
                 if full_response:
-                    new_turn = ChatHistory(
+                    with Session(bind=engine) as write_db:
+                        new_turn = ChatHistory(
                             chat_id=payload.chatId,
                             userResponse=payload.query,
                             agentResponse=full_response,
                         )
-                    db.add(new_turn)
-                    db.commit()
+                        write_db.add(new_turn)
+                        write_db.commit()
+
         return StreamingResponse(
-                    stream_and_save(),
-                    media_type="text/plain; charset=utf-8",
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "Connection": "keep-alive",
-                        "X-Accel-Buffering": "no",
-                    }
-                )
+            stream_and_save(),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(
-            status_code= status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Internal server error {str(e)}"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Internal server error {str(e)}",
         )
